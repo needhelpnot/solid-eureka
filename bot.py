@@ -3,12 +3,13 @@ from datetime import date, datetime, time
 from zoneinfo import ZoneInfo
 
 import jdatetime
-from telegram import Update, InlineKeyboardButton as B, InlineKeyboardMarkup as M, BotCommand
+from telegram import (Update, InlineKeyboardButton as B, InlineKeyboardMarkup as M,
+                      BotCommand, ReplyKeyboardMarkup)
 from telegram.error import BadRequest
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                           MessageHandler, ContextTypes, filters)
 
-from content import HANZI, QUOTES, POEMS
+from content import HANZI, QUOTES, PHILOSOPHY
 
 logging.basicConfig(level=logging.INFO)
 
@@ -21,12 +22,17 @@ os.makedirs(DATA, exist_ok=True)
 db = sqlite3.connect(os.path.join(DATA, "bot.db"), check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
-CREATE TABLE IF NOT EXISTS users(chat_id INTEGER PRIMARY KEY, morning TEXT DEFAULT '08:00', evening TEXT DEFAULT '21:00');
+CREATE TABLE IF NOT EXISTS users(chat_id INTEGER PRIMARY KEY, morning TEXT DEFAULT '08:00', evening TEXT DEFAULT '21:00', checkins TEXT DEFAULT '12:30,16:00,19:30');
+CREATE TABLE IF NOT EXISTS checkins(chat_id INTEGER, ts TEXT, ans INTEGER);
 CREATE TABLE IF NOT EXISTS exams(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, title TEXT, day TEXT);
 CREATE TABLE IF NOT EXISTS board(chat_id INTEGER, k TEXT, issue TEXT DEFAULT '', due TEXT DEFAULT '', note TEXT DEFAULT '', done TEXT DEFAULT '[]', PRIMARY KEY(chat_id,k));
 CREATE TABLE IF NOT EXISTS moods(chat_id INTEGER, day TEXT, mood INTEGER, PRIMARY KEY(chat_id,day));
 CREATE TABLE IF NOT EXISTS lines(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, text TEXT);
 """)
+try:
+    db.execute("ALTER TABLE users ADD COLUMN checkins TEXT DEFAULT '12:30,16:00,19:30'")
+except sqlite3.OperationalError:
+    pass
 db.commit()
 
 # ---------- helpers ----------
@@ -128,8 +134,11 @@ async def cmd_exams(update, ctx):
 
 @auth
 async def cmd_addexam(update, ctx):
+    await add_exam(update, ctx, " ".join(ctx.args).strip())
+
+
+async def add_exam(update, ctx, text):
     chat = update.effective_chat.id
-    text = " ".join(ctx.args).strip()
     if "|" in text:
         title, ds = text.rsplit("|", 1)
     else:
@@ -158,45 +167,19 @@ def morning_text(chat):
     up = [(r, d) for r, d in up if d >= today()][:3]
     if up:
         out.append("⏳ نزدیک‌ترین‌ها\n" + "\n".join(f"• {r['title']} — {left(d)}" for r, d in up))
-    w, p, m, ez, ep, ef = pick(HANZI)
-    out.append(f"🈶 واژه‌ی امروز\n{w}  ({p})\n{m}\n\n{ez}\n{ep}\n{ef}")
+    w, p, m, note, ez, ep, ef = pick(HANZI)
+    out.append(f"🈶 واژه‌ی امروز\n{w}  ({p})\n{m}\n\n💡 {note}\n\nمثال:\n{ez}\n{ep}\n{ef}")
     zh, py, fa_, src = pick(QUOTES, 3)
     out.append(f"📜 جمله‌ی امروز\n{zh}\n{py}\n{fa_}\n— {src}")
-    pool = list(POEMS) + [(r["text"], "", "", "خط شخصی من")
-                          for r in db.execute("SELECT text FROM lines WHERE chat_id=? ORDER BY id", (chat,))]
-    zh, py, fa_, src = pick(pool, 7)
-    block = "\n".join(x for x in (zh, py, fa_) if x)
-    out.append(f"🎵 خط امروز\n{block}\n— {src}")
+    orig, fq, who = pick(PHILOSOPHY, 5)
+    block = (orig + "\n" if orig else "") + fq
+    out.append(f"🧠 فلسفه‌ی امروز\n{block}\n— {who}")
     return "\n\n".join(out)
 
 
 @auth
 async def cmd_today(update, ctx):
     await update.message.reply_text(morning_text(update.effective_chat.id))
-
-
-@auth
-async def cmd_addline(update, ctx):
-    chat = update.effective_chat.id
-    text = " ".join(ctx.args).strip()
-    if not text:
-        await update.message.reply_text("این‌طور بفرست:\n/addline یک خط یا جمله‌ی دلخواه")
-        return
-    ensure_user(chat, ctx)
-    db.execute("INSERT INTO lines(chat_id,text) VALUES(?,?)", (chat, text[:300]))
-    db.commit()
-    await update.message.reply_text("به خط‌های روزانه اضافه شد.")
-
-
-@auth
-async def cmd_lines(update, ctx):
-    chat = update.effective_chat.id
-    rows = db.execute("SELECT * FROM lines WHERE chat_id=? ORDER BY id", (chat,)).fetchall()
-    if not rows:
-        await update.message.reply_text("هنوز خط شخصی نداری. با /addline یکی اضافه کن.")
-        return
-    kb = M([[B("🗑 " + r["text"][:40], callback_data=f"l:{r['id']}")] for r in rows])
-    await update.message.reply_text("خط‌های شخصی تو (برای حذف بزن):", reply_markup=kb)
 
 
 # ---------- mood ----------
@@ -322,14 +305,15 @@ async def on_cb(update, ctx):
                    (chat, today().isoformat(), int(p[1])))
         db.commit()
         await safe_edit(q, f"ثبت شد: {MOODS[int(p[1])]}\nبا /week حال این هفته را ببین.")
+    elif p[0] == "c" and len(p) == 2 and p[1].isdigit() and int(p[1]) < len(CK_BTNS):
+        db.execute("INSERT INTO checkins(chat_id,ts,ans) VALUES(?,?,?)",
+                   (chat, datetime.now(TZ).isoformat(timespec="minutes"), int(p[1])))
+        db.commit()
+        await safe_edit(q, CK_REPLY[int(p[1])])
     elif p[0] == "x" and len(p) == 2 and p[1].isdigit():
         db.execute("DELETE FROM exams WHERE id=? AND chat_id=?", (int(p[1]), chat))
         db.commit()
         await safe_edit(q, exams_text(chat), exams_kb(chat))
-    elif p[0] == "l" and len(p) == 2 and p[1].isdigit():
-        db.execute("DELETE FROM lines WHERE id=? AND chat_id=?", (int(p[1]), chat))
-        db.commit()
-        await safe_edit(q, "حذف شد. برای دیدن فهرست دوباره /lines را بزن.")
 
 
 @auth
@@ -341,6 +325,9 @@ async def on_text(update, ctx):
         return
     k, f = a
     val = update.message.text.strip()
+    if k == "__exam":
+        await add_exam(update, ctx, val)
+        return
     if val in ("-", "حذف"):
         v = ""
     elif f == "due":
@@ -371,6 +358,37 @@ async def evening_job(ctx):
         await ctx.bot.send_message(chat, "امشب حالت چطور بود؟", reply_markup=mood_kb())
 
 
+CK_MSGS = [
+    "سلام! یه سر زدم ببینم روزت چطور می‌گذره؟",
+    "وسط روز یه نفس عمیق بکش. تا اینجا چطور بوده؟",
+    "یه لحظه از کار بیا بیرون: آب خوردی؟ نشستنت راحته؟",
+    "حال‌وهوات چطوره؟ لازم نیست چیز خاصی بنویسی، فقط یکی از دکمه‌ها.",
+    "تا اینجا چه کار کوچکی انجام دادی که ازش راضی هستی؟",
+    "کمی استراحت هم جزو کار است. حالت چطوره؟",
+]
+CK_BTNS = ["😄 عالیه", "🙂 خوبم", "😮‍💨 سخته", "💧 استراحت"]
+CK_REPLY = [
+    "عالیه! همین ریتم را نگه دار 💪",
+    "خوبه. ادامه بده و یادت نره آب بخوری.",
+    "سخت می‌گذره؟ فقط یک کار کوچک انتخاب کن و همان را انجام بده، بعد پنج دقیقه استراحت. اگر سنگینی‌اش زیاد است، با یکی از آدم‌های نزدیکت حرف بزن.",
+    "👍 یک استراحت کوتاه: آب، کمی کشش، چند نفس عمیق. بعد برگرد.",
+]
+
+
+async def checkin_job(ctx):
+    chat = ctx.job.chat_id
+    now = datetime.now(TZ)
+    text = CK_MSGS[(now.date().toordinal() + now.hour) % len(CK_MSGS)]
+    near = [(r, date.fromisoformat(r["day"])) for r in exams(chat)]
+    near = [(r, d) for r, d in near if 0 <= (d - today()).days <= 3]
+    if near:
+        r, d = near[0]
+        text += f"\n\n⏳ {r['title']} — {left(d)}"
+    kb = M([[B(CK_BTNS[0], callback_data="c:0"), B(CK_BTNS[1], callback_data="c:1")],
+            [B(CK_BTNS[2], callback_data="c:2"), B(CK_BTNS[3], callback_data="c:3")]])
+    await ctx.bot.send_message(chat, text, reply_markup=kb)
+
+
 def hm(s):
     h, m = s.split(":")
     return time(int(h), int(m), tzinfo=TZ)
@@ -383,6 +401,11 @@ def schedule(app, chat):
             j.schedule_removal()
     app.job_queue.run_daily(morning_job, hm(r["morning"]), chat_id=chat, name=f"m{chat}")
     app.job_queue.run_daily(evening_job, hm(r["evening"]), chat_id=chat, name=f"e{chat}")
+    for i in range(6):
+        for j in app.job_queue.get_jobs_by_name(f"c{chat}-{i}"):
+            j.schedule_removal()
+    for i, t in enumerate([x for x in (r["checkins"] or "").split(",") if x][:5]):
+        app.job_queue.run_daily(checkin_job, hm(t), chat_id=chat, name=f"c{chat}-{i}")
 
 
 def ensure_user(chat, ctx):
@@ -407,6 +430,30 @@ async def cmd_time(update, ctx):
     await update.message.reply_text(f"تنظیم شد. پیام صبح {ctx.args[0]} و پرسش حال {ctx.args[1]}.")
 
 
+@auth
+async def cmd_checkin(update, ctx):
+    chat = update.effective_chat.id
+    ensure_user(chat, ctx)
+    args = ctx.args
+    if not args:
+        cur = db.execute("SELECT checkins FROM users WHERE chat_id=?", (chat,)).fetchone()[0]
+        status = "خاموش است" if not cur else "ساعت‌ها: " + " ، ".join(cur.split(","))
+        await update.message.reply_text(
+            f"سر زدن‌های روزانه: {status}\nتغییر: /checkin 12:30 16:00 19:30\nخاموش کردن: /checkin off")
+        return
+    if args[0].lower() == "off":
+        val = ""
+    elif 1 <= len(args) <= 5 and all(re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", a) for a in args):
+        val = ",".join(f"{int(a.split(':')[0]):02d}:{a.split(':')[1]}" for a in args)
+    else:
+        await update.message.reply_text("این‌طور بفرست:\n/checkin 12:30 16:00 19:30\nیا برای خاموش کردن:\n/checkin off")
+        return
+    db.execute("UPDATE users SET checkins=? WHERE chat_id=?", (val, chat))
+    db.commit()
+    schedule(ctx.application, chat)
+    await update.message.reply_text("خاموش شد." if not val else f"تنظیم شد. سر می‌زنم ساعت {' ، '.join(val.split(','))}.")
+
+
 HELP = """سلام 👋
 این میز کار توست. دستورها:
 
@@ -416,16 +463,36 @@ HELP = """سلام 👋
 🗂 /board — میز نشریه
 🙂 /mood — حال امروز
 📅 /week — حال این هفته
-🌅 /today — پیام امروز (واژه، جمله، خط)
-➕ /addline متن — یک خط دلخواه برای پیام روزانه
-📃 /lines — خط‌های شخصی من
+🌅 /today — پیام امروز (واژه، جمله، فلسفه)
+💬 /checkin — سر زدن‌های وسط روز (ساعت‌ها یا خاموش)
 🕗 /time 08:00 21:00 — ساعت پیام صبح و پرسش حال"""
+
+
+L_EX, L_BD, L_MD = "⏳ امتحان‌ها", "🗂 میز نشریه", "🙂 حال امروز"
+L_WK, L_TD, L_ADD = "📅 حال هفته", "🌅 پیام امروز", "➕ امتحان جدید"
+MENU = ReplyKeyboardMarkup(
+    [[L_EX, L_BD, L_MD], [L_WK, L_TD, L_ADD]],
+    resize_keyboard=True, is_persistent=True)
+MENU_RE = "^(" + "|".join([L_EX, L_BD, L_MD, L_WK, L_TD, L_ADD]) + ")$"
 
 
 @auth
 async def cmd_start(update, ctx):
     ensure_user(update.effective_chat.id, ctx)
-    await update.message.reply_text(HELP)
+    await update.message.reply_text(HELP, reply_markup=MENU)
+
+
+@auth
+async def on_menu(update, ctx):
+    ctx.user_data.pop("await", None)
+    t = update.message.text
+    if t == L_ADD:
+        ctx.user_data["await"] = ("__exam", "")
+        await update.message.reply_text("عنوان و تاریخ را این‌طور بفرست:\nامتحان دستور | 1405/10/25")
+        return
+    fn = {L_EX: cmd_exams, L_BD: cmd_board, L_MD: cmd_mood,
+          L_WK: cmd_week, L_TD: cmd_today}[t]
+    await fn(update, ctx)
 
 
 async def post_init(app):
@@ -438,8 +505,7 @@ async def post_init(app):
         BotCommand("mood", "حال امروز"),
         BotCommand("week", "حال این هفته"),
         BotCommand("today", "پیام امروز"),
-        BotCommand("addline", "افزودن خط دلخواه"),
-        BotCommand("lines", "خط‌های شخصی"),
+        BotCommand("checkin", "سر زدن‌های وسط روز"),
         BotCommand("time", "ساعت پیام‌ها"),
     ])
 
@@ -450,10 +516,11 @@ def main():
     app = Application.builder().token(TOKEN).post_init(post_init).build()
     for name, fn in [("start", cmd_start), ("help", cmd_start), ("exams", cmd_exams),
                      ("addexam", cmd_addexam), ("board", cmd_board), ("mood", cmd_mood),
-                     ("week", cmd_week), ("today", cmd_today), ("addline", cmd_addline),
-                     ("lines", cmd_lines), ("time", cmd_time)]:
+                     ("week", cmd_week), ("today", cmd_today), ("checkin", cmd_checkin),
+                     ("time", cmd_time)]:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CallbackQueryHandler(on_cb))
+    app.add_handler(MessageHandler(filters.Regex(MENU_RE), on_menu))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.run_polling(drop_pending_updates=True)
 
